@@ -121,6 +121,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -2813,6 +2814,79 @@ public class FetchRequestManagerTest {
         assertEquals(1L, subscriptions.position(tp1).offset);
         assertEquals(4, recordsToTest.get(0).offset());
         assertEquals(5, recordsToTest.get(1).offset());
+    }
+
+    /**
+     * Verifies that when an empty incremental fetch session response is received (no new data
+     * from the broker), the FetchBuffer is woken up so that awaitNotEmpty() in
+     * AsyncKafkaConsumer.pollForFetches() returns immediately. Without this fix, the application
+     * thread would block for the full poll timeout (up to heartbeat.interval.ms ≈ 3000ms by
+     * default), causing a significant latency regression compared to the ClassicKafkaConsumer.
+     */
+    @Test
+    public void testEmptyIncrementalFetchResponseWakesFetchBuffer() throws Exception {
+        buildFetcher(2);
+
+        assignFromUser(new HashSet<>(Arrays.asList(tp0, tp1)));
+        subscriptions.seekValidated(tp0, new SubscriptionState.FetchPosition(0, Optional.empty(), metadata.currentLeader(tp0)));
+        subscriptions.seekValidated(tp1, new SubscriptionState.FetchPosition(1, Optional.empty(), metadata.currentLeader(tp1)));
+
+        // First response: establish an incremental fetch session with some records.
+        LinkedHashMap<TopicIdPartition, FetchResponseData.PartitionData> partitions1 = new LinkedHashMap<>();
+        partitions1.put(tidp0, new FetchResponseData.PartitionData()
+                .setPartitionIndex(tp0.partition())
+                .setHighWatermark(2)
+                .setLastStableOffset(2)
+                .setLogStartOffset(0)
+                .setRecords(records));
+        partitions1.put(tidp1, new FetchResponseData.PartitionData()
+                .setPartitionIndex(tp1.partition())
+                .setHighWatermark(100)
+                .setLogStartOffset(0)
+                .setRecords(emptyRecords));
+        FetchResponse resp1 = FetchResponse.of(Errors.NONE, 0, 123, partitions1, List.of());
+        client.prepareResponse(resp1);
+        assertEquals(1, sendFetches());
+        networkClientDelegate.poll(time.timer(0));
+        assertTrue(fetcher.hasCompletedFetches());
+        // Drain the fetched records to clear the buffer.
+        fetchRecords();
+
+        // There is still a buffered record from tp0 (maxPollRecords=2, 3 records produced).
+        assertEquals(0, sendFetches());
+        fetchRecords();
+
+        // Second response: empty incremental fetch session response (no new data).
+        LinkedHashMap<TopicIdPartition, FetchResponseData.PartitionData> partitions2 = new LinkedHashMap<>();
+        FetchResponse resp2 = FetchResponse.of(Errors.NONE, 0, 123, partitions2, List.of());
+        client.prepareResponse(resp2);
+        assertEquals(1, sendFetches());
+        networkClientDelegate.poll(time.timer(0));
+
+        // The buffer should be empty (no new CompletedFetch was added).
+        assertTrue(fetcher.fetchBuffer.isEmpty());
+
+        // Verify that awaitNotEmpty() returns immediately (within 200ms) rather than
+        // blocking for the full timeout. Without the fix, this would block for the
+        // entire 10-second timer duration.
+        AtomicBoolean awaitReturned = new AtomicBoolean(false);
+        CompletableFuture<Long> awaitDuration = new CompletableFuture<>();
+        Thread waiterThread = new Thread(() -> {
+            long start = System.nanoTime();
+            fetcher.fetchBuffer.awaitNotEmpty(time.timer(10_000));
+            long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+            awaitReturned.set(true);
+            awaitDuration.complete(elapsed);
+        });
+        waiterThread.start();
+        waiterThread.join(5_000);
+
+        assertTrue(awaitReturned.get(),
+                "awaitNotEmpty() should have returned immediately due to wakeup, but it blocked");
+        long elapsed = awaitDuration.get();
+        assertTrue(elapsed < 200,
+                "awaitNotEmpty() took " + elapsed + "ms, expected < 200ms. " +
+                        "Empty incremental fetch responses should wake up the FetchBuffer.");
     }
 
     @Test
