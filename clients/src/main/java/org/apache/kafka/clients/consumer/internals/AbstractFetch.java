@@ -222,6 +222,10 @@ public abstract class AbstractFetch implements Closeable {
                 fetchBuffer.add(completedFetch);
             }
 
+            if (responseData.isEmpty()) {
+                fetchBuffer.wakeup();
+            }
+
             if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
                 List<Node> leaderNodes = new ArrayList<>();
 
