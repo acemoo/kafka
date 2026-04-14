@@ -171,60 +171,8 @@ public abstract class AbstractFetch implements Closeable {
             }
 
             final Map<TopicPartition, FetchResponseData.PartitionData> responseData = response.responseData(handler.sessionTopicNames(), requestVersion);
-            final Set<TopicPartition> partitions = new HashSet<>(responseData.keySet());
-            final FetchMetricsAggregator metricAggregator = new FetchMetricsAggregator(metricsManager, partitions);
-
-            Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo = new HashMap<>();
-            for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
-                TopicPartition partition = entry.getKey();
-                FetchRequest.PartitionData requestData = data.sessionPartitions().get(partition);
-
-                if (requestData == null) {
-                    String message;
-
-                    if (data.metadata().isFull()) {
-                        message = MessageFormatter.arrayFormat(
-                                "Response for missing full request partition: partition={}; metadata={}",
-                                new Object[]{partition, data.metadata()}).getMessage();
-                    } else {
-                        message = MessageFormatter.arrayFormat(
-                                "Response for missing session request partition: partition={}; metadata={}; toSend={}; toForget={}; toReplace={}",
-                                new Object[]{partition, data.metadata(), data.toSend(), data.toForget(), data.toReplace()}).getMessage();
-                    }
-
-                    // Received fetch response for missing session partition
-                    throw new IllegalStateException(message);
-                }
-
-                long fetchOffset = requestData.fetchOffset;
-                FetchResponseData.PartitionData partitionData = entry.getValue();
-
-                log.debug("Fetch {} at offset {} for partition {} returned fetch data {}",
-                        fetchConfig.isolationLevel, fetchOffset, partition, partitionData);
-
-                Errors partitionError = Errors.forCode(partitionData.errorCode());
-                if (partitionError == Errors.NOT_LEADER_OR_FOLLOWER || partitionError == Errors.FENCED_LEADER_EPOCH) {
-                    log.debug("For {}, received error {}, with leaderIdAndEpoch {}", partition, partitionError, partitionData.currentLeader());
-                    if (partitionData.currentLeader().leaderId() != -1 && partitionData.currentLeader().leaderEpoch() != -1) {
-                        partitionsWithUpdatedLeaderInfo.put(partition, new Metadata.LeaderIdAndEpoch(
-                            Optional.of(partitionData.currentLeader().leaderId()), Optional.of(partitionData.currentLeader().leaderEpoch())));
-                    }
-                }
-
-                CompletedFetch completedFetch = new CompletedFetch(
-                        completedFetchLog,
-                        subscriptions,
-                        decompressionBufferSupplier,
-                        partition,
-                        partitionData,
-                        metricAggregator,
-                        fetchOffset);
-                fetchBuffer.add(completedFetch);
-            }
-
-            if (responseData.isEmpty()) {
-                fetchBuffer.wakeup();
-            }
+            final Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo =
+                    processResponseData(responseData, data);
 
             if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
                 List<Node> leaderNodes = new ArrayList<>();
@@ -249,6 +197,78 @@ public abstract class AbstractFetch implements Closeable {
         } finally {
             removePendingFetchRequest(fetchTarget, data.metadata().sessionId());
         }
+    }
+
+    /**
+     * Processes the partition data from a fetch response, creating {@link CompletedFetch} entries
+     * and adding them to the {@link FetchBuffer}. If the response contains no partition data
+     * (e.g., an empty incremental fetch session response), the buffer is woken up so that
+     * {@code awaitNotEmpty()} in the application thread returns immediately, allowing it to
+     * send a new fetch request without waiting for the full poll timeout.
+     *
+     * @param responseData the partition data from the fetch response
+     * @param data the fetch request data containing session partition information
+     * @return a map of partitions with updated leader information
+     */
+    private Map<TopicPartition, Metadata.LeaderIdAndEpoch> processResponseData(
+            final Map<TopicPartition, FetchResponseData.PartitionData> responseData,
+            final FetchSessionHandler.FetchRequestData data) {
+        final Set<TopicPartition> partitions = new HashSet<>(responseData.keySet());
+        final FetchMetricsAggregator metricAggregator = new FetchMetricsAggregator(metricsManager, partitions);
+
+        Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo = new HashMap<>();
+        for (Map.Entry<TopicPartition, FetchResponseData.PartitionData> entry : responseData.entrySet()) {
+            TopicPartition partition = entry.getKey();
+            FetchRequest.PartitionData requestData = data.sessionPartitions().get(partition);
+
+            if (requestData == null) {
+                String message;
+
+                if (data.metadata().isFull()) {
+                    message = MessageFormatter.arrayFormat(
+                            "Response for missing full request partition: partition={}; metadata={}",
+                            new Object[]{partition, data.metadata()}).getMessage();
+                } else {
+                    message = MessageFormatter.arrayFormat(
+                            "Response for missing session request partition: partition={}; metadata={}; toSend={}; toForget={}; toReplace={}",
+                            new Object[]{partition, data.metadata(), data.toSend(), data.toForget(), data.toReplace()}).getMessage();
+                }
+
+                // Received fetch response for missing session partition
+                throw new IllegalStateException(message);
+            }
+
+            long fetchOffset = requestData.fetchOffset;
+            FetchResponseData.PartitionData partitionData = entry.getValue();
+
+            log.debug("Fetch {} at offset {} for partition {} returned fetch data {}",
+                    fetchConfig.isolationLevel, fetchOffset, partition, partitionData);
+
+            Errors partitionError = Errors.forCode(partitionData.errorCode());
+            if (partitionError == Errors.NOT_LEADER_OR_FOLLOWER || partitionError == Errors.FENCED_LEADER_EPOCH) {
+                log.debug("For {}, received error {}, with leaderIdAndEpoch {}", partition, partitionError, partitionData.currentLeader());
+                if (partitionData.currentLeader().leaderId() != -1 && partitionData.currentLeader().leaderEpoch() != -1) {
+                    partitionsWithUpdatedLeaderInfo.put(partition, new Metadata.LeaderIdAndEpoch(
+                        Optional.of(partitionData.currentLeader().leaderId()), Optional.of(partitionData.currentLeader().leaderEpoch())));
+                }
+            }
+
+            CompletedFetch completedFetch = new CompletedFetch(
+                    completedFetchLog,
+                    subscriptions,
+                    decompressionBufferSupplier,
+                    partition,
+                    partitionData,
+                    metricAggregator,
+                    fetchOffset);
+            fetchBuffer.add(completedFetch);
+        }
+
+        if (responseData.isEmpty()) {
+            fetchBuffer.wakeup();
+        }
+
+        return partitionsWithUpdatedLeaderInfo;
     }
 
     /**
