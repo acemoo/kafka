@@ -175,28 +175,34 @@ public abstract class AbstractFetch implements Closeable {
                     processResponseData(responseData, data);
 
             if (!partitionsWithUpdatedLeaderInfo.isEmpty()) {
-                List<Node> leaderNodes = new ArrayList<>();
-
-                for (FetchResponseData.NodeEndpoint e : response.data().nodeEndpoints()) {
-                    Node node = new Node(e.nodeId(), e.host(), e.port(), e.rack());
-
-                    if (!node.equals(Node.noNode()))
-                        leaderNodes.add(node);
-                }
-
-                Set<TopicPartition> updatedPartitions = metadata.updatePartitionLeadership(partitionsWithUpdatedLeaderInfo, leaderNodes);
-                updatedPartitions.forEach(
-                    tp -> {
-                        log.debug("For {}, as the leader was updated, position will be validated.", tp);
-                        subscriptions.maybeValidatePositionForCurrentLeader(apiVersions, tp, metadata.currentLeader(tp));
-                    }
-                );
+                updatePartitionLeadership(response, partitionsWithUpdatedLeaderInfo);
             }
 
             metricsManager.recordLatency(resp.destination(), resp.requestLatencyMs());
         } finally {
             removePendingFetchRequest(fetchTarget, data.metadata().sessionId());
         }
+    }
+
+    private void updatePartitionLeadership(
+            final FetchResponse response,
+            final Map<TopicPartition, Metadata.LeaderIdAndEpoch> partitionsWithUpdatedLeaderInfo) {
+        List<Node> leaderNodes = new ArrayList<>();
+
+        for (FetchResponseData.NodeEndpoint e : response.data().nodeEndpoints()) {
+            Node node = new Node(e.nodeId(), e.host(), e.port(), e.rack());
+
+            if (!node.equals(Node.noNode()))
+                leaderNodes.add(node);
+        }
+
+        Set<TopicPartition> updatedPartitions = metadata.updatePartitionLeadership(partitionsWithUpdatedLeaderInfo, leaderNodes);
+        updatedPartitions.forEach(
+            tp -> {
+                log.debug("For {}, as the leader was updated, position will be validated.", tp);
+                subscriptions.maybeValidatePositionForCurrentLeader(apiVersions, tp, metadata.currentLeader(tp));
+            }
+        );
     }
 
     /**
